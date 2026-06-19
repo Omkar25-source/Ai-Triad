@@ -1,0 +1,303 @@
+{
+  "name": "AI Support Triage Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "support-triage",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "ce2ddd2f-bc00-44cf-872a-e9a54de25676",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1104,
+        128
+      ],
+      "webhookId": "support-triage"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json;\n\nconst required = ['customer_id', 'message', 'channel'];\nfor (const field of required) {\n  if (!body[field] || typeof body[field] !== 'string' || body[field].trim() === '') {\n    throw new Error(`Missing or invalid required field: ${field}`);\n  }\n}\n\nconst message = body.message.trim().slice(0, 2000);\nconst channel = body.channel.trim().toLowerCase();\nconst customer_id = body.customer_id.trim();\nconst product = (body.product || 'unspecified').trim().toLowerCase();\nconst priority = (body.priority || 'normal').trim().toLowerCase();\n\nconst headers = $('Webhook').first().json.headers || {};\n\nreturn [{\n  json: {\n    customer_id,\n    message,\n    channel,\n    priority,\n    product,\n    timestamp: new Date().toISOString(),\n    metadata: {\n      ip: headers['x-forwarded-for'] || headers['x-real-ip'] || 'unknown',\n      user_agent: headers['user-agent'] || 'unknown',\n      received_at: new Date().toISOString()\n    }\n  }\n}];"
+      },
+      "id": "e34a6805-45b1-404b-8660-376a28064481",
+      "name": "Validate & Structure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -880,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat"
+      },
+      "id": "c62f0199-3195-4588-9ec2-0d35d034bd08",
+      "name": "AI Triage",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.5,
+      "position": [
+        -656,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const original = $('Validate & Structure').first().json;\nconst aiRaw = $input.first().json.message?.content\n  || $input.first().json.choices?.[0]?.message?.content\n  || $input.first().json.text\n  || '';\n\nlet aiResult;\ntry {\n  const clean = aiRaw.replace(/```json|```/g, '').trim();\n  aiResult = JSON.parse(clean);\n} catch (e) {\n  aiResult = {\n    category: 'general',\n    sentiment: 'neutral',\n    priority_score: 5,\n    summary: 'Unable to parse AI classification automatically.',\n    suggested_action: 'Route to general support for manual review.',\n    escalate: false,\n    keywords: []\n  };\n}\n\nconst destination = aiResult.escalate\n  ? 'escalation_team'\n  : aiResult.category === 'billing'\n    ? 'billing_team'\n    : 'general_support';\n\nconst urgency = aiResult.priority_score >= 8\n  ? 'high'\n  : aiResult.priority_score >= 4\n    ? 'medium'\n    : 'low';\n\nconst ticket_id = `TKT-${original.customer_id}-${Date.now()}`;\n\nreturn [{\n  json: {\n    ...original,\n    ticket_id,\n    ai_triage: aiResult,\n    routing: {\n      destination,\n      urgency,\n      processed_at: new Date().toISOString()\n    }\n  }\n}];"
+      },
+      "id": "b2ad0ee5-b32d-4c30-be01-fb395d34c012",
+      "name": "Parse & Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -448,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-escalate",
+              "leftValue": "={{ $json.ai_triage.escalate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "4cf14813-2ac7-403b-9a3a-4de33e2283e1",
+      "name": "IF Escalate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -224,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=🚨 ESCALATION ALERT — Priority {{ $json.ai_triage.priority_score }}/10\n\nCustomer: {{ $json.customer_id }} | Product: {{ $json.product }}\nCategory: {{ $json.ai_triage.category }} | Sentiment: {{ $json.ai_triage.sentiment }}\n\nSummary:\n{{ $json.ai_triage.summary }}\n\nSuggested Action:\n{{ $json.ai_triage.suggested_action }}\n\nKeywords: {{ $json.ai_triage.keywords.join(', ') }}\nTicket: {{ $json.ticket_id }}",
+        "otherOptions": {}
+      },
+      "id": "ad68f6eb-5341-43a4-8d1f-00a8daaacf2c",
+      "name": "Slack Escalation Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "a881935f-7756-4609-b280-297fdf8016c2"
+    },
+    {
+      "parameters": {
+        "fromEmail": "support-bot@yourdomain.com",
+        "toEmail": "support-team@yourdomain.com",
+        "subject": "=Support Ticket {{ $json.ticket_id }} — {{ $json.ai_triage.category }}",
+        "html": "=<div style=\"font-family:Arial,sans-serif;max-width:600px;\">\n<h2 style=\"color:#2c3e50;\">New Support Ticket: {{ $json.ticket_id }}</h2>\n<p><strong>Customer:</strong> {{ $json.customer_id }}<br>\n<strong>Product:</strong> {{ $json.product }}<br>\n<strong>Category:</strong> {{ $json.ai_triage.category }}<br>\n<strong>Sentiment:</strong> {{ $json.ai_triage.sentiment }}<br>\n<strong>Priority Score:</strong> {{ $json.ai_triage.priority_score }}/10</p>\n<div style=\"background:#f4f6f8;padding:12px;border-radius:6px;margin:12px 0;\">\n<strong>Summary:</strong><p>{{ $json.ai_triage.summary }}</p>\n</div>\n<div style=\"background:#eef9f0;padding:12px;border-radius:6px;margin:12px 0;\">\n<strong>Suggested Action:</strong><p>{{ $json.ai_triage.suggested_action }}</p>\n</div>\n<p><strong>Original Message:</strong><br>{{ $json.message }}</p>\n</div>",
+        "options": {}
+      },
+      "id": "259a695b-d10d-4127-93cd-089dc49ec15c",
+      "name": "Email Triage Summary",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        240
+      ],
+      "webhookId": "92a3f5e9-a0b4-47a2-b3b1-6bf958b15ca0"
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "base": {
+          "__rl": true,
+          "value": "REPLACE_WITH_BASE_ID",
+          "mode": "id"
+        },
+        "table": {
+          "__rl": true,
+          "value": "REPLACE_WITH_TABLE_ID",
+          "mode": "id"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "customer_id": "={{ $json.customer_id }}",
+            "message": "={{ $json.message }}",
+            "channel": "={{ $json.channel }}",
+            "product": "={{ $json.product }}",
+            "category": "={{ $json.ai_triage.category }}",
+            "sentiment": "={{ $json.ai_triage.sentiment }}",
+            "priority_score": "={{ $json.ai_triage.priority_score }}",
+            "summary": "={{ $json.ai_triage.summary }}",
+            "suggested_action": "={{ $json.ai_triage.suggested_action }}",
+            "escalate": "={{ $json.ai_triage.escalate }}",
+            "keywords": "={{ $json.ai_triage.keywords.join(', ') }}",
+            "routing_destination": "={{ $json.routing.destination }}",
+            "urgency": "={{ $json.routing.urgency }}",
+            "processed_at": "={{ $json.routing.processed_at }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "d32e3b29-f27a-412d-911a-e6e713d49e94",
+      "name": "Airtable Log Ticket",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        224,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {\n  status: \"success\",\n  ticket_id: $json.ticket_id,\n  routing: $json.routing,\n  ai_triage: $json.ai_triage,\n  processed_at: $json.routing.processed_at\n} }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "a4d319a0-5889-4d97-98a2-ecf0053c84cf",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.2,
+      "position": [
+        448,
+        128
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate & Structure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Structure": {
+      "main": [
+        [
+          {
+            "node": "AI Triage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Triage": {
+      "main": [
+        [
+          {
+            "node": "Parse & Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Route": {
+      "main": [
+        [
+          {
+            "node": "IF Escalate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Escalate?": {
+      "main": [
+        [
+          {
+            "node": "Slack Escalation Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email Triage Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Escalation Alert": {
+      "main": [
+        [
+          {
+            "node": "Airtable Log Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Triage Summary": {
+      "main": [
+        [
+          {
+            "node": "Airtable Log Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Airtable Log Ticket": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "2dded117-0e7a-4574-8cc8-915581e16ab8",
+  "meta": {
+    "instanceId": "a733143e281540ecf3fa843fdebabd47240d8f7b319a556e9914eaa8083fb2f4"
+  },
+  "nodeGroups": [],
+  "id": "HHh5u442zWPkKF9n",
+  "tags": []
+}
